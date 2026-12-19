@@ -177,6 +177,54 @@ _PRONOUN_ROLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Same matches as _PRONOUN_ROLE_RE, found word by word. _PRONOUN_ROLE_RE itself is
+# retried at every word of a long tail (IGNORECASE makes [A-Z][a-z]+ match any word),
+# which is quadratic. The sweep below is linear and returns the same (name, role) pairs.
+_LETTER_RUN_RE = re.compile(r"[A-Za-z]+")
+_PRONOUN_WORDS = frozenset({"his", "her", "their", "its"})
+
+
+def _pronoun_role_matches(sentence: str):
+    """Yield (name, role) pairs that finditer over _PRONOUN_ROLE_RE would give."""
+    words = [(m.start(), m.end()) for m in _LETTER_RUN_RE.finditer(sentence)]
+    n = len(words)
+
+    def text(i):
+        return sentence[words[i][0]:words[i][1]].lower()
+
+    def good(i):  # name words need at least two letters
+        return words[i][1] - words[i][0] >= 2
+
+    def linked(a, b):  # only whitespace between word a and word b
+        gap = sentence[words[a][1]:words[b][0]]
+        return bool(gap) and gap.isspace()
+
+    lo = 0
+    while lo < n:
+        if not good(lo):
+            lo += 1
+            continue
+        s = lo
+        best = None
+        k = s + 1
+        while k < n:
+            # words s..k-1 are good and linked here
+            if (k - s >= 2 and text(k) == "is" and linked(k - 1, k)
+                    and k + 2 < n and linked(k, k + 1) and text(k + 1) in _PRONOUN_WORDS
+                    and linked(k + 1, k + 2)):
+                best = k  # keep the rightmost tail: the greedy regex takes the longest name
+            if good(k) and linked(k - 1, k):
+                k += 1
+            else:
+                break
+        if best is None:
+            lo = k
+            continue
+        role_last = best + 3 if best + 3 < n and linked(best + 2, best + 3) else best + 2
+        yield sentence[words[s][0]:words[best - 1][1]], sentence[words[best + 2][0]:words[role_last][1]]
+        lo = role_last + 1
+
+
 # "[Person] is [Org]'s [Role]" — possessive org pattern
 _ORG_POSSESSIVE_RE = re.compile(
     r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+is\s+([A-Z][A-Z0-9]{1,})'s\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)",
@@ -305,9 +353,9 @@ def extract_entities_from_text(text: str) -> ExtractionResult:
 
         # 4. Pronoun-subject role: "[Person] is his/her/their [Role]"
         # Also uses finditer; dedup prevents double-counting overlap with ROLE_RE.
-        for pronoun_match in (_PRONOUN_ROLE_RE.finditer(sentence) if pronoun_candidate else ()):
-            person = _extract_name_with_title(pronoun_match.group(1))
-            role = pronoun_match.group(2).strip().lower()
+        for pronoun_name, pronoun_role in (_pronoun_role_matches(sentence) if pronoun_candidate else ()):
+            person = _extract_name_with_title(pronoun_name)
+            role = pronoun_role.strip().lower()
             if current_org_context:
                 key = (current_org_context, role, person)
                 if key not in _seen:
